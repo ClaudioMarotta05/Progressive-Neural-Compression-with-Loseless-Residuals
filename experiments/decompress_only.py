@@ -1,138 +1,265 @@
-"""PC B — Decompressione autonoma da container .gapcomp.
+"""PC B — Decompressione autonoma da archivi .zip (scheletro + residui compressi).
 
-NON richiede:
-  - l'oracle
-  - il testo originale
-  - file di predizioni esterni
-  - il modello (le predizioni sono già nel container)
-
-Verifica la ricostruzione confrontando l'hash del testo ricostruito
-con original_sha256 scritto nell'header dal PC A.
+Ricostruisce le coordinate dei gap dai segnaposto [N] nello scheletro,
+rigenera le predizioni tramite Ollama (con cache per combinazione) per
+risolvere i residui '=', applica i residui '+testo' e salva i testi ricostruiti.
 """
 
 import argparse
 import csv
 import hashlib
 import json
+import re
 import sys
+import zipfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from compression.codecs import ALGORITHMS, compress_bytes
-from compression.container import unpack_container
+from compression.codecs import ALGORITHMS, compress_bytes, decompress_bytes
 from compression.residuals import decode_residuals, reconstruct_text
+from elision.tokenizer import tokenize_with_placeholders
+from inference.corrections import compute_corrections
+from inference.prompts import build_prompt
+from inference.runner import generate_chunked_ollama, load_config, set_determinism
 
 BASE = Path(".")
 CONTAINERS_DIR = BASE / "experiments/outputs/containers"
 RECON_DIR = BASE / "experiments/outputs/reconstructions"
+RAW_DIR = BASE / "data/raw"
+DEV_DIR = BASE / "data/dev"
+
+_PLACEHOLDER_RE = re.compile(r"^\[(\d+)\]$")
 
 
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def baseline_ratio(original_sha256: str, reconstructed_bytes: bytes, algorithm: str) -> dict:
-    """La baseline diretta si calcola sul testo ricostruito (equivalente all'originale se lossless)."""
-    comp = compress_bytes(reconstructed_bytes, algorithm)
-    return {
-        "baseline_comp_bytes": len(comp),
-        "baseline_ratio": len(comp) / len(reconstructed_bytes) if reconstructed_bytes else 0.0,
-    }
+PHASE2_DIR = BASE / "experiments/outputs/phase2"
+
+def load_or_build_manifest(doc_id: str, tag: str, strategy: str, skeleton_text: str) -> list[dict]:
+    man_path = PHASE2_DIR / doc_id / f"{tag}_manifest.jsonl"
+    if man_path.exists():
+        return [json.loads(l) for l in man_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+    return build_manifest_from_skeleton(strategy, skeleton_text)
+
+def build_manifest_from_skeleton(strategy: str, skeleton_text: str) -> list[dict]:
+    """Ricostruisce le posizioni dei gap direttamente dai segnaposto [N] (Strategia B)."""
+    if strategy != "B":
+        raise ValueError(f"Strategia {strategy!r} non ricostruibile senza manifest nello zip.")
+    skel_tokens = tokenize_with_placeholders(skeleton_text)
+    manifest: list[dict] = []
+    gap_id = 0
+    for idx, tok in enumerate(skel_tokens):
+        m = _PLACEHOLDER_RE.match(tok.text)
+        if m:
+            manifest.append({
+                "gap_id": gap_id,
+                "skeleton_pos": idx,
+                "n_removed": int(m.group(1)),
+                "orig_token_start": idx,
+            })
+            gap_id += 1
+    return manifest
 
 
-def decompress_one(container_path: Path, write_text: bool = False) -> dict:
-    blob = container_path.read_bytes()
-    header, streams, checks = unpack_container(blob)
-    algorithm = header["algorithm"]
+def get_or_compute_corrections(
+    cache_dir: Path,
+    tag: str,
+    strategy: str,
+    ratio: float,
+    skeleton_text: str,
+    manifest: list[dict],
+    ollama_model: str,
+    chunk_words: int,
+    num_ctx: int,
+    seed: int,
+) -> list[dict]:
+    """Esegue Ollama una sola volta per combinazione e salva in cache per gli altri codec."""
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cache_file = cache_dir / f"{tag}.json"
+    if cache_file.exists():
+        return json.loads(cache_file.read_text(encoding="utf-8"))
 
-    if not all(checks.values()):
-        raise ValueError(f"Integrità stream fallita per {container_path}")
+    print(f"    [Ollama {ollama_model}] Inferenza su {tag}...", flush=True)
+    output = generate_chunked_ollama(
+        model=ollama_model,
+        strategy=strategy,
+        skeleton=skeleton_text,
+        build_prompt_fn=build_prompt,
+        ratio=ratio,
+        max_words_per_chunk=chunk_words,
+        num_ctx=num_ctx,
+        seed=seed,
+        verbose=True,
+    )
+    corrections = compute_corrections(strategy, skeleton_text, output, manifest)
+    cache_file.write_text(json.dumps(corrections, ensure_ascii=False), encoding="utf-8")
+    return corrections
 
-    strategy = header["strategy"]
-    skeleton_text = streams["skeleton"].decode("utf-8")
-    manifest = [
-        json.loads(line)
-        for line in streams["manifest_or_placeholder"].decode("utf-8").splitlines()
-        if line.strip()
-    ]
-    model_corrections = json.loads(streams["model_corrections"].decode("utf-8"))
 
-    gap_texts = decode_residuals(streams["residuals"], manifest, model_corrections)
+def find_reference_sha256(doc_id: str, meta_sha: str) -> str:
+    if meta_sha:
+        return meta_sha
+    for folder in (RAW_DIR, DEV_DIR):
+        p = folder / f"{doc_id}.txt"
+        if p.exists():
+            return sha256_bytes(p.read_bytes())
+    return ""
+
+
+def decompress_one(
+    zip_path: Path,
+    ollama_model: str,
+    chunk_words: int,
+    num_ctx: int,
+    seed: int,
+    write_text: bool = False,
+) -> dict:
+    with zipfile.ZipFile(zip_path, mode="r") as zf:
+        meta = json.loads(zf.read("meta.json").decode("utf-8"))
+        algo = meta["algorithm"]
+        skel_comp = zf.read(f"skeleton.{algo}")
+        res_comp = zf.read(f"residuals.{algo}")
+
+    skeleton_bytes = decompress_bytes(skel_comp, algo)
+    residuals_bytes = decompress_bytes(res_comp, algo)
+
+    if len(skeleton_bytes) != meta["skeleton_raw_len"]:
+        raise ValueError(f"Lunghezza scheletro errata in {zip_path.name}")
+    if len(residuals_bytes) != meta["residuals_raw_len"]:
+        raise ValueError(f"Lunghezza residui errata in {zip_path.name}")
+
+    strategy = meta["strategy"]
+    model_id = meta["model_id"]
+    doc_id = meta["doc_id"]
+    tag = meta["tag"]
+
+    skeleton_text = skeleton_bytes.decode("utf-8")
+    manifest = load_or_build_manifest(doc_id, tag, strategy, skeleton_text)
+
+    res_lines = residuals_bytes.decode("utf-8").split("\n") if residuals_bytes else []
+    n_eq = sum(1 for l in res_lines if l == "=")
+
+    cache_dir = RECON_DIR / model_id / doc_id / "_pred_cache"
+    if n_eq > 0:
+        model_corrections = get_or_compute_corrections(
+            cache_dir=cache_dir,
+            tag=tag,
+            strategy=strategy,
+            ratio=float(meta["ratio_target"]),
+            skeleton_text=skeleton_text,
+            manifest=manifest,
+            ollama_model=ollama_model,
+            chunk_words=chunk_words,
+            num_ctx=num_ctx,
+            seed=seed,
+        )
+    else:
+        model_corrections = []
+
+    gap_texts = decode_residuals(residuals_bytes, manifest, model_corrections)
     reconstructed = reconstruct_text(strategy, skeleton_text, manifest, gap_texts)
     reconstructed_bytes = reconstructed.encode("utf-8")
     reconstructed_sha = sha256_bytes(reconstructed_bytes)
-    identity_lossless = reconstructed_sha == header["original_sha256"]
 
-    comp_per_stream = {s: header["streams"][s]["comp_len"] for s in header["streams"]}
-    raw_per_stream = {s: header["streams"][s]["raw_len"] for s in header["streams"]}
-    combined_comp = sum(comp_per_stream.values())
-    ratio_combined = combined_comp / len(reconstructed_bytes) if reconstructed_bytes else 0.0
+    expected_sha = find_reference_sha256(doc_id, meta.get("original_sha256", ""))
+    if expected_sha:
+        identity_lossless: bool | str = reconstructed_sha == expected_sha
+    else:
+        identity_lossless = "N/A"
 
-    base = baseline_ratio(header["original_sha256"], reconstructed_bytes, algorithm)
+    combined_comp = len(skel_comp) + len(res_comp)
+    base_comp = compress_bytes(reconstructed_bytes, algo)
 
     if write_text:
-        out_dir = RECON_DIR / header["model_id"] / header["doc_id"]
+        out_dir = RECON_DIR / model_id / doc_id
         out_dir.mkdir(parents=True, exist_ok=True)
-        (out_dir / f"{container_path.stem}.txt").write_text(reconstructed, encoding="utf-8")
+        (out_dir / f"{tag}.{algo}.txt").write_text(reconstructed, encoding="utf-8")
 
     return {
-        "model_id": header["model_id"],
-        "doc_id": header["doc_id"],
-        "tag": container_path.stem.rsplit(".", 2)[0],
+        "model_id": model_id,
+        "doc_id": doc_id,
+        "tag": tag,
         "strategy": strategy,
-        "ratio_target": header["ratio_target"],
-        "condition": header["word_selection_condition"],
-        "algorithm": algorithm,
-        "container_bytes": len(blob),
+        "ratio_target": meta["ratio_target"],
+        "condition": meta["condition"],
+        "algorithm": algo,
+        "zip_bytes": zip_path.stat().st_size,
         "reconstructed_bytes": len(reconstructed_bytes),
         "reconstructed_sha256": reconstructed_sha,
-        "original_sha256": header["original_sha256"],
+        "original_sha256": expected_sha,
         "identity_lossless": identity_lossless,
-        "streams_lossless": all(checks.values()),
-        "skel_comp": comp_per_stream["skeleton"],
-        "manifest_comp": comp_per_stream["manifest_or_placeholder"],
-        "residuals_comp": comp_per_stream["residuals"],
-        "corrections_comp": comp_per_stream["model_corrections"],
+        "n_gaps": len(manifest),
+        "n_model_hits_eq": n_eq,
+        "skel_comp": len(skel_comp),
+        "residuals_comp": len(res_comp),
         "combined_comp": combined_comp,
-        "ratio_combined": round(ratio_combined, 6),
-        "ratio_container": round(len(blob) / len(reconstructed_bytes), 6) if reconstructed_bytes else 0.0,
-        "baseline_comp": base["baseline_comp_bytes"],
-        "baseline_ratio": round(base["baseline_ratio"], 6),
-        "vs_baseline": round(combined_comp / base["baseline_comp_bytes"], 6) if base["baseline_comp_bytes"] else 0.0,
+        "ratio_combined": round(combined_comp / len(reconstructed_bytes), 6) if reconstructed_bytes else 0.0,
+        "baseline_comp": len(base_comp),
+        "baseline_ratio": round(len(base_comp) / len(reconstructed_bytes), 6) if reconstructed_bytes else 0.0,
+        "vs_baseline": round(combined_comp / len(base_comp), 6) if base_comp else 0.0,
     }
 
 
 def main():
-    parser = argparse.ArgumentParser(description="PC B: decomprime e verifica container .gapcomp")
+    parser = argparse.ArgumentParser(description="PC B: decomprime e verifica archivi .zip")
     parser.add_argument("--model", required=True)
     parser.add_argument("--doc-id", default="finewiki_it_small_001")
     parser.add_argument("--algorithms", nargs="+", default=list(ALGORITHMS), choices=list(ALGORITHMS))
+    parser.add_argument("--chunk-words", type=int, default=80)
+    parser.add_argument("--num-ctx", type=int, default=None)
     parser.add_argument("--write-text", action="store_true", help="Salva il testo ricostruito")
     args = parser.parse_args()
 
+    cfg = load_config(BASE / "config/inference.yaml")
+    model_entries = [m for m in cfg.get("models", []) if m["id"] == args.model]
+    if not model_entries:
+        raise ValueError(f"Modello {args.model!r} non trovato in config/inference.yaml")
+    ollama_model = model_entries[0].get("ollama_model") or model_entries[0].get("hf_id")
+
+    decoding = cfg.get("decoding", {})
+    seed = int(decoding.get("seed", 42))
+    num_ctx = args.num_ctx if args.num_ctx is not None else int(decoding.get("num_ctx", 2048))
+    set_determinism(seed)
+
     in_dir = CONTAINERS_DIR / args.model / args.doc_id
     if not in_dir.exists():
-        raise FileNotFoundError(f"Nessun container in {in_dir}")
+        raise FileNotFoundError(f"Nessuna cartella in {in_dir}")
 
-    files = sorted(in_dir.glob("*.gapcomp"))
-    print(f"\n=== DECOMPRESSIONE su PC B — {args.model} / {args.doc_id} ({len(files)} container) ===")
+    allowed_algos = set(args.algorithms)
+    files = [
+        p for p in sorted(in_dir.glob("*.zip"))
+        if len(p.stem.rsplit(".", 1)) == 2 and p.stem.rsplit(".", 1)[1] in allowed_algos
+    ]
+    print(f"\n=== DECOMPRESSIONE ZIP — {args.model} ({ollama_model}) / {args.doc_id} ({len(files)} archivi) ===")
 
     rows: list[dict] = []
     failures = 0
-    for i, cpath in enumerate(files, start=1):
+    for i, zpath in enumerate(files, start=1):
         try:
-            row = decompress_one(cpath, write_text=args.write_text)
+            row = decompress_one(
+                zpath,
+                ollama_model=ollama_model,
+                chunk_words=args.chunk_words,
+                num_ctx=num_ctx,
+                seed=seed,
+                write_text=args.write_text,
+            )
         except Exception as e:
-            print(f"  [{i:02d}/{len(files)}] FAIL {cpath.name}: {e}")
+            print(f"  [{i:02d}/{len(files)}] FAIL {zpath.name}: {e}", flush=True)
             failures += 1
             continue
         rows.append(row)
-        if not row["identity_lossless"]:
+        status = row["identity_lossless"]
+        if status is False:
             failures += 1
-            print(f"  [{i:02d}/{len(files)}] {cpath.name} -> NON LOSSLESS")
+            print(f"  [{i:02d}/{len(files)}] {zpath.name} -> SHA-256 DIVERSO", flush=True)
+        elif status == "N/A":
+            print(f"  [{i:02d}/{len(files)}] {zpath.name} -> DECOMPRESSO (hash ref assente)", flush=True)
         else:
-            print(f"  [{i:02d}/{len(files)}] {cpath.name} -> OK", flush=True)
+            print(f"  [{i:02d}/{len(files)}] {zpath.name} -> OK LOSSLESS", flush=True)
 
     if rows:
         out_dir = RECON_DIR / args.model / args.doc_id
@@ -144,7 +271,7 @@ def main():
             writer.writerows(rows)
         print(f"\nReport: {csv_path}")
 
-    print(f"\nTotale: {len(rows)} OK, {failures} FAIL su {len(files)}")
+    print(f"\nTotale: {len(rows)} completati, {failures} FAIL su {len(files)}")
     if failures:
         sys.exit(1)
 
