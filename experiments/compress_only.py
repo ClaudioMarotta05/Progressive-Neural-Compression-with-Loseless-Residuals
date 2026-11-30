@@ -1,16 +1,18 @@
-"""PC A — Compressione: produce container .gapcomp autosufficienti."""
+"""Compressione: genera uno .zip per ogni coppia (combinazione x algoritmo)
+contenente esclusivamente scheletro compresso e residui compressi.
+"""
 
 import argparse
 import csv
 import hashlib
 import json
 import sys
+import zipfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from compression.codecs import ALGORITHMS
-from compression.container import pack_container
+from compression.codecs import ALGORITHMS, compress_bytes
 from compression.residuals import encode_residuals
 
 BASE = Path(".")
@@ -53,7 +55,7 @@ def compress_all(model_id: str, doc_id: str, algorithms: list[str]) -> list[dict
         raise FileNotFoundError(f"Nessuna predizione in {in_phase5}")
 
     rows: list[dict] = []
-    print(f"\n=== COMPRESSIONE su PC A — {model_id} / {doc_id} ({len(p5_files)} combinazioni) ===")
+    print(f"\n=== COMPRESSIONE ZIP (SCHELETRO + RESIDUI) — {model_id} / {doc_id} ({len(p5_files)} combinazioni) ===")
 
     for i, p5_path in enumerate(p5_files, start=1):
         tag = p5_path.stem
@@ -67,75 +69,85 @@ def compress_all(model_id: str, doc_id: str, algorithms: list[str]) -> list[dict
         condition = p5["condition"]
         model_corrections = p5["corrections"]
 
-        skeleton_bytes = (in_phase2 / f"{tag}_skeleton.txt").read_bytes()
-        manifest_bytes = (in_phase2 / f"{tag}_manifest.jsonl").read_bytes()
-        oracle = load_jsonl(in_phase2 / f"{tag}_oracle.jsonl")
-        manifest = load_jsonl(in_phase2 / f"{tag}_manifest.jsonl")
+        skel_path = in_phase2 / f"{tag}_skeleton.txt"
+        man_path = in_phase2 / f"{tag}_manifest.jsonl"
+        ora_path = in_phase2 / f"{tag}_oracle.jsonl"
+
+        skeleton_bytes = skel_path.read_bytes()
+        manifest = load_jsonl(man_path)
+        oracle = load_jsonl(ora_path)
 
         residuals_bytes, res_stats = encode_residuals(manifest, model_corrections, oracle)
-        model_corrections_bytes = json.dumps(
-            model_corrections, ensure_ascii=False, separators=(",", ":")
-        ).encode("utf-8")
 
         for algo in algorithms:
-            blob, header = pack_container(
-                doc_id=doc_id,
-                strategy=strategy,
-                ratio=ratio,
-                condition=condition,
-                model_id=model_id,
-                algorithm=algo,
-                original_sha256=original_sha,
-                skeleton_bytes=skeleton_bytes,
-                manifest_bytes=manifest_bytes,
-                residuals_bytes=residuals_bytes,
-                model_corrections_bytes=model_corrections_bytes,
-            )
-            out_path = out_dir / f"{tag}.{algo}.gapcomp"
-            out_path.write_bytes(blob)
+            skel_comp = compress_bytes(skeleton_bytes, algo)
+            res_comp = compress_bytes(residuals_bytes, algo)
+            combined = len(skel_comp) + len(res_comp)
 
-            streams = header["streams"]
-            combined = sum(streams[s]["comp_len"] for s in streams)
-            row = {
-                "model_id": model_id,
+            meta = {
                 "doc_id": doc_id,
+                "model_id": model_id,
                 "tag": tag,
                 "strategy": strategy,
                 "ratio_target": ratio,
                 "condition": condition,
                 "algorithm": algo,
-                "orig_bytes": orig_len,
-                "container_bytes": len(blob),
-                "skel_comp": streams["skeleton"]["comp_len"],
-                "manifest_comp": streams["manifest_or_placeholder"]["comp_len"],
-                "residuals_comp": streams["residuals"]["comp_len"],
-                "corrections_comp": streams["model_corrections"]["comp_len"],
-                "combined_comp": combined,
-                "ratio_combined": round(combined / orig_len, 6) if orig_len else None,
-                "ratio_container": round(len(blob) / orig_len, 6) if orig_len else None,
-                "n_exact_hits": res_stats["n_exact_hits"],
-                "exact_hit_rate": res_stats["exact_hit_rate"],
                 "original_sha256": original_sha,
+                "skeleton_raw_len": len(skeleton_bytes),
+                "residuals_raw_len": len(residuals_bytes),
+                "skeleton_comp_len": len(skel_comp),
+                "residuals_comp_len": len(res_comp),
             }
-            rows.append(row)
 
-        print(f"  [{i:02d}/{len(p5_files)}] {tag}  -> {len(algorithms)} container", flush=True)
+            zip_path = out_dir / f"{tag}.{algo}.zip"
+            # ZIP_STORED perché i due stream sono già compressi con deflate/bwt/ppm
+            with zipfile.ZipFile(zip_path, mode="w", compression=zipfile.ZIP_STORED) as zf:
+                zf.writestr(f"skeleton.{algo}", skel_comp)
+                zf.writestr(f"residuals.{algo}", res_comp)
+                zf.writestr("meta.json", json.dumps(meta, ensure_ascii=False, indent=2))
+
+            rows.append(
+                {
+                    "model_id": model_id,
+                    "doc_id": doc_id,
+                    "tag": tag,
+                    "strategy": strategy,
+                    "ratio_target": ratio,
+                    "condition": condition,
+                    "algorithm": algo,
+                    "orig_bytes": orig_len,
+                    "skel_raw": len(skeleton_bytes),
+                    "res_raw": len(residuals_bytes),
+                    "skel_comp": len(skel_comp),
+                    "res_comp": len(res_comp),
+                    "combined_comp": combined,
+                    "zip_bytes": zip_path.stat().st_size,
+                    "ratio_combined": round(combined / orig_len, 6) if orig_len else None,
+                    "n_exact_hits": res_stats["n_exact_hits"],
+                    "exact_hit_rate": res_stats["exact_hit_rate"],
+                    "original_sha256": original_sha,
+                    "zip_file": zip_path.name,
+                }
+            )
+
+        print(f"  [{i:02d}/{len(p5_files)}] {tag} -> {len(algorithms)} zip", flush=True)
 
     if not rows:
-        raise RuntimeError("Nessun container generato (controlla gli output di Fase 5).")
+        raise RuntimeError("Nessun file zip generato (controlla gli output di Fase 5).")
 
     csv_path = out_dir / "compression_report.csv"
     with csv_path.open("w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
         writer.writeheader()
         writer.writerows(rows)
+
     print(f"\nReport: {csv_path}")
-    print(f"Container in: {out_dir}")
+    print(f"Zip salvati in: {out_dir}")
     return rows
 
 
 def main():
-    parser = argparse.ArgumentParser(description="PC A: comprime e produce container autosufficienti")
+    parser = argparse.ArgumentParser(description="Genera uno zip per ogni coppia (scheletro + residui compressi)")
     parser.add_argument("--model", required=True, help="model_1, model_2, ...")
     parser.add_argument("--doc-id", default="finewiki_it_small_001")
     parser.add_argument("--algorithms", nargs="+", default=list(ALGORITHMS), choices=list(ALGORITHMS))
