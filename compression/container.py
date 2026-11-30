@@ -1,12 +1,23 @@
-"""Container binario gapcomp/1 con i 3 stream compressi separatamente e verifica SHA-256."""
+"""Container binario gapcomp/2 con 4 stream compressi separatamente.
+
+Stream:
+  - skeleton              : lo scheletro
+  - manifest_or_placeholder : il manifest (o i placeholder in B)
+  - residuals             : i residui ('=' o '+testo')
+  - model_corrections     : le predizioni del modello (JSON)
+
+L'header include original_sha256 del testo originale: il decoder
+verifica la ricostruzione senza avere l'originale.
+"""
+
 import hashlib
 import json
 import struct
 
 from compression.codecs import compress_bytes, decompress_bytes
 
-FORMAT_VERSION = "gapcomp/1"
-STREAM_NAMES = ("skeleton", "manifest_or_placeholder", "corrections")
+FORMAT_VERSION = "gapcomp/2"
+STREAM_NAMES = ("skeleton", "manifest_or_placeholder", "residuals", "model_corrections")
 FORBIDDEN_KEYS = {"removed_words", "removed_text", "oracle_text", "oracle"}
 
 
@@ -15,7 +26,6 @@ def _sha256(data: bytes) -> str:
 
 
 def check_manifest_no_oracle(manifest_bytes: bytes) -> bool:
-    """Verifica che il manifest non contenga mai campi oracle vietati dal protocollo."""
     text = manifest_bytes.decode("utf-8")
     for line in text.splitlines():
         if not line.strip():
@@ -33,18 +43,21 @@ def pack_container(
     condition: str,
     model_id: str,
     algorithm: str,
+    original_sha256: str,
     skeleton_bytes: bytes,
     manifest_bytes: bytes,
-    corrections_bytes: bytes,
+    residuals_bytes: bytes,
+    model_corrections_bytes: bytes,
 ) -> tuple[bytes, dict]:
-    """Comprime i 3 stream e impacchetta il container binario gapcomp/1."""
+    """Comprime i 4 stream e impacchetta il container gapcomp/2."""
     if not check_manifest_no_oracle(manifest_bytes):
         raise ValueError("Violazione protocollo: campi oracle vietati trovati nel manifest!")
 
     raw_streams = {
         "skeleton": skeleton_bytes,
         "manifest_or_placeholder": manifest_bytes,
-        "corrections": corrections_bytes,
+        "residuals": residuals_bytes,
+        "model_corrections": model_corrections_bytes,
     }
     comp_streams: dict[str, bytes] = {}
     streams_meta: dict[str, dict] = {}
@@ -69,17 +82,14 @@ def pack_container(
         "word_selection_condition": condition,
         "model_id": model_id,
         "algorithm": algorithm,
+        "original_sha256": original_sha256,
         "streams": streams_meta,
     }
     header_bytes = json.dumps(header, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
-    blob = (
-        struct.pack(">I", len(header_bytes))
-        + header_bytes
-        + comp_streams["skeleton"]
-        + comp_streams["manifest_or_placeholder"]
-        + comp_streams["corrections"]
-    )
+    blob = struct.pack(">I", len(header_bytes)) + header_bytes
+    for name in STREAM_NAMES:
+        blob += comp_streams[name]
     return blob, header
 
 

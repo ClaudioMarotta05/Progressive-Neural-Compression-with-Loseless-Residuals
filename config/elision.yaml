@@ -13,7 +13,7 @@ strategies:
     reconstructible: true
 
 ratios:
-  values: [0.10, 0.20, 0.30, 0.40, 0.50]
+  values: [0.10, 0.40, 0.80]
 
 gap_generation:
   contiguous: false

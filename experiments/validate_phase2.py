@@ -13,7 +13,7 @@ config = load_config(BASE / "config/base.yaml")
 elision_cfg = load_config(BASE / "config/elision.yaml")
 conditions = elision_cfg["gap_generation"]["word_selection"]["conditions"]
 
-doc_path = sorted(Path("data/dev").glob("*small*.txt"))[0]
+doc_path = sorted(Path("data/raw").glob("*small*.txt"))[0]
 doc_id = doc_path.stem
 text = doc_path.read_text(encoding="utf-8")
 

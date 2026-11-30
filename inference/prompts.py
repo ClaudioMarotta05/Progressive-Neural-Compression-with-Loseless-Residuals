@@ -1,24 +1,50 @@
-"""Template di prompt zero-shot per strategia A e B.
-Fissati nel codice per il collaudo minimo (Opzione B).
-Dopo il collaudo, spostare in config/prompts.yaml con bump a v1.2.
-"""
+"""Prompt compatto per Strategia B (segnaposto [N]) ottimizzato per velocità e riempimento."""
 
-STRATEGY_A_TEMPLATE = """Sei un correttore di testi italiani. Nel testo seguente alcune parole sono state rimosse senza segnaposto.
-Riscrivi l'intero testo inserendo le parole mancanti nei punti in cui la frase è incompleta, mantenendo invariate le parole già presenti.
-Rispondi SOLO con il testo ricostruito, senza commenti né spiegazioni.
+COMPRESS_B_TEMPLATE = (
+    "Riscrivi il testo italiano sostituendo OGNI segnaposto [N] con esattamente N parole "
+    "([1]=1 parola, [2]=2 parole, [3]=3 parole). Rimuovi tutte le parentesi [ e ]. "
+    "Copia identiche tutte le altre parole.\n"
+    "Esempio:\n"
+    "Input: Il treno [2] in stazione [1] dieci [3].\n"
+    "Output: Il treno è arrivato in stazione dopo dieci minuti di ritardo.\n\n"
+    "Testo:\n{skeleton}"
+)
 
-{skeleton}"""
+DECOMPRESS_B_TEMPLATE = (
+    "Ricostruisci il testo italiano sostituendo OGNI segnaposto [N] con esattamente N parole "
+    "([1]=1 parola, [2]=2 parole, [3]=3 parole). Rimuovi tutte le parentesi [ e ]. "
+    "Copia identiche tutte le altre parole.\n"
+    "Esempio:\n"
+    "Input: Il treno [2] in stazione [1] dieci [3].\n"
+    "Output: Il treno è arrivato in stazione dopo dieci minuti di ritardo.\n\n"
+    "Testo:\n{skeleton}"
+)
 
-STRATEGY_B_TEMPLATE = """Sei un correttore di testi italiani. Nel testo seguente alcune parole mancanti sono indicate con segnaposto nella forma [N], dove N è il numero di parole rimosse.
-Riscrivi l'intero testo sostituendo ogni [N] con esattamente N parole italiane adatte al contesto, senza lasciare nessuna parentesi quadra [N] nel risultato.
-Rispondi SOLO con il testo ricostruito, senza commenti né spiegazioni.
+RETRY_B_TEMPLATE = (
+    "Nel testo seguente sono rimasti dei segnaposto [N] non sostituiti. "
+    "Sostituisci OGNI [N] con N parole italiane sensate ([1]=1 parola, [2]=2 parole, [3]=3 parole) "
+    "eliminando [ e ]. Lascia invariato tutto il resto.\n\n"
+    "{skeleton}"
+)
 
-{skeleton}"""
 
+def build_prompt(
+    strategy: str,
+    skeleton: str,
+    mode: str = "compress",
+    error_gap_ids: list[int] | None = None,
+) -> str:
+    if strategy != "B":
+        raise ValueError(f"Strategia non supportata: {strategy!r}")
 
-def build_prompt(strategy: str, skeleton: str) -> str:
-    if strategy == "A":
-        return STRATEGY_A_TEMPLATE.format(skeleton=skeleton)
-    if strategy == "B":
-        return STRATEGY_B_TEMPLATE.format(skeleton=skeleton)
-    raise ValueError(f"Strategia sconosciuta: {strategy!r}. Attese: 'A' o 'B'.")
+    if mode == "compress":
+        return COMPRESS_B_TEMPLATE.format(skeleton=skeleton)
+
+    if mode == "decompress":
+        _ = error_gap_ids
+        return DECOMPRESS_B_TEMPLATE.format(skeleton=skeleton)
+
+    if mode == "retry":
+        return RETRY_B_TEMPLATE.format(skeleton=skeleton)
+
+    raise ValueError(f"Modalità non supportata: {mode!r}")

@@ -12,7 +12,7 @@ def test_strategies_defined():
 
 def test_ratios_frozen():
     elision = load("elision.yaml")
-    assert elision["ratios"]["values"] == [0.10, 0.20, 0.30, 0.40, 0.50]
+    assert elision["ratios"]["values"] == [0.10, 0.40, 0.80]
 
 def test_metrics_streams_match_compression():
     metrics = load("metrics.yaml")
@@ -33,7 +33,7 @@ def test_seed_derivation_consistent():
 def test_base_has_paths_scales_splits():
     base = load("base.yaml")
     assert "paths" in base and "data_dev" in base["paths"]
-    assert set(base["scales"].keys()) == {"small", "medium", "large"}
+    assert set(base["scales"].keys()) == {"small"}
     assert base["splits"]["holdout_fraction"] == 0.20
 
 def test_tokenizer_placeholder_atomic():
@@ -58,16 +58,3 @@ def test_metrics_has_controls():
 def test_splits_has_n_docs_per_scale():
     base = load("base.yaml")
     assert base["splits"]["n_docs_per_scale"] == 10
-
-
-
-
-
-
-
-
-
-
-
-
-

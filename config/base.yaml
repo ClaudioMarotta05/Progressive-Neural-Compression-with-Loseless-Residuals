@@ -16,8 +16,6 @@ paths:
 
 scales:
   small:  {target_words: 10_000,   tolerance: 0.05}
-  medium: {target_words: 100_000,  tolerance: 0.05}
-  large:  {target_words: 1_000_000, tolerance: 0.05}
 
 splits:
   method: "document_level_hash"

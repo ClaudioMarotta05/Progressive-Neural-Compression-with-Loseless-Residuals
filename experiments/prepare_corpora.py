@@ -1,7 +1,7 @@
 """
 experiments/prepare_corpora.py
 
-Genera N documenti per scala (small, medium, large) leggendo in streaming il
+Genera N documenti per scala (small) leggendo in streaming il
 subset italiano di finewiki (HuggingFaceFW/finewiki, config itwiki, licenza
 CC BY-SA). Ogni documento ha una dimensione target in parole secondo il
 tokenizzatore congelato in config/tokenizer.yaml.
@@ -13,7 +13,6 @@ Output: N file .txt per scala in data/raw/.
 """
 
 import re
-import hashlib
 from pathlib import Path
 from datasets import load_dataset
 
@@ -21,15 +20,15 @@ from datasets import load_dataset
 GLOBAL_SEED = 42
 SCALES = {
     "small": 10_000,
-    "medium": 100_000,
-    "large": 1_000_000,
 }
 DOCS_PER_SCALE = 10
 WORD_RE = re.compile(r"[A-Za-zÀ-ÖØ-öø-ÿ0-9_]+")
 OUTPUT_DIR = Path("data/raw")
 
+
 def count_words(text: str) -> int:
     return sum(1 for _ in WORD_RE.finditer(text))
+
 
 def main():
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -71,6 +70,7 @@ def main():
 
     print(f"\nTotale documenti generati: {total_docs}")
     print(f"Posizione: {OUTPUT_DIR.resolve()}")
+
 
 if __name__ == "__main__":
     main()

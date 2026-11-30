@@ -1,21 +1,14 @@
 models:
   - id: "model_1"
-    hf_id: "Qwen/Qwen2.5-0.5B-Instruct"
-    revision: "7ae557604adf67be50417f59c2c2f167def9a775"
+    ollama_model: "qwen2.5:1.5b"          # ~1.0 GB, più solido sulle parole rispetto allo 0.5B ma molto più rapido dei 2B-3B
   - id: "model_2"
-    hf_id: "Qwen/Qwen2.5-1.5B-Instruct"
-    revision: "989aa7980e4cf806f80c7fef2b1adb7bc71aa306"
+    ollama_model: "qwen2.5:0.5b"          # ~0.4 GB, il più veloce in assoluto per misurare il limite inferiore di tempo e accuratezza
 
 decoding:
-  do_sample: false
   temperature: 0.0
-  top_p: 1.0
-  top_k: 0
-  num_beams: 1
+  num_ctx: 2048
+  num_gpu: -1
   seed: 42
 
 runtime:
-  torch_manual_seed: true
-  cuda_manual_seed_all: true
-  deterministic_algorithms: true
-  # I modelli Qwen richiedono trust_remote_code=True
+  ollama_url: "http://localhost:11434"
