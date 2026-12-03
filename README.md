@@ -140,3 +140,11 @@ Confronto delle metriche medie aggregate tra **`model_1` (`qwen2.5:1.5b`, 360 ar
 * `experiments/decompress_only.py` — Decompressione distribuita degli archivi `.zip` tramite Ollama e verifica `SHA-256`.
 * `experiments/outputs/reconstructions/model_1/summary_all_10_docs.csv` — Risultati aggregati `qwen2.5:1.5b`.
 * `experiments/outputs/reconstructions/model_2/summary_all_10_docs.csv` — Risultati aggregati `gemma3:1b`.
+
+
+### Grafici Comparativi (`model_1` vs `model_2`)
+
+![Compression Ratio per Codec e Target](experiments/outputs/plots/01_compression_ratio_by_codec_and_target.png)
+![Strategie di Mascheramento su PPM](experiments/outputs/plots/02_ratio_by_mask_strategy_ppm.png)
+![Exact Hits vs Fedeltà Cross-Hardware](experiments/outputs/plots/03_exact_hits_vs_fidelity.png)
+![Heatmap Overhead vs Baseline PPM](experiments/outputs/plots/04_overhead_vs_baseline_heatmap.png)
