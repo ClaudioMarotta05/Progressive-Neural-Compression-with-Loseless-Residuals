@@ -1,150 +1,226 @@
 # Progressive Neural Compression with Lossless Residuals
 
-Sistema sperimentale di compressione testuale **scheletro + predizione neurale + residui lossless** sviluppato per il corso di **Compressione Dati** (Università degli Studi di Salerno).
+![Protocol](https://img.shields.io/badge/protocol-v1.2-blue)
+![Python](https://img.shields.io/badge/python-3.12-3776AB)
+![Backend](https://img.shields.io/badge/inference-Ollama-black)
+![Status](https://img.shields.io/badge/status-Fase%207%20completata-success)
 
-L'idea centrale consiste nell'elidere selettivamente una frazione di parole da un documento per ottenere uno **scheletro** con segnaposto `[N]`, utilizzare un **Large Language Model (LLM)** locale tramite Ollama per predire i token mancanti e memorizzare esclusivamente uno stream compatto di **residui** (`=` per gli *exact hit* del modello, `+testo` per le correzioni), comprimendo infine entrambi gli stream con algoritmi classici (`PPM`, `BWT`, `Deflate`).
+Pipeline sperimentale per la **compressione neurale progressiva con residui lossless** su testi in lingua italiana, sviluppata per il corso di **Compressione Dati** — *Università degli Studi di Salerno*.
 
----
-
-## Architettura della Pipeline
-
-Il repository supporta due modalità operative:
-1. **Pipeline completa locale (Fasi 1–5):** esecuzione end-to-end su singola macchina.
-2. **Scenario distribuito Encoder / Decoder (Compressione & Decompressione separata):**
-   * **Lato Mittente / Encoder (`compress_only.py`):** genera lo scheletro, esegue l'inferenza LLM locale, calcola i residui lossless (`=` / `+testo`) e impacchetta gli stream compressi in archivi `.zip` minimali (`skeleton.<algo>`, `residuals.<algo>`, `meta.json`) senza trasmettere né il testo originale né le predizioni del modello.
-   * **Lato Destinatario / Decoder (`decompress_only.py`):** estrae e decomprime gli stream dallo `.zip`, ricostruisce le coordinate dei gap (dai `manifest.jsonl` di Fase 2 o direttamente dai segnaposto `[N]`), esegue localmente l'inferenza tramite Ollama con cache per combinazione (`_pred_cache`), applica i residui per risolvere i gap `=` e `+testo` e rigenera il documento `.txt` completo.
+Il sistema elide progressivamente parole da un documento per produrre uno **scheletro testuale**, tenta di ricostruire i gap tramite un LLM locale/distribuito e codifica lo scarto necessario a garantire la fedeltà tramite codec lossless tradizionali (**PPM**, **BWT**, **Deflate**).
 
 ---
 
-## Requisiti e Installazione
+## Panoramica delle versioni del protocollo
 
-* **Python:** 3.11+ (testato su Linux e macOS Apple Silicon)
-* **Ollama:** server locale attivo su `http://localhost:11434`
+Per preservare la tracciabilità sperimentale, il repository separa esplicitamente la pipeline distribuita attuale (**v1.2**) dalla pipeline locale precedente (**v1.1**):
+
+| Aspetto | Protocollo v1.2 (attivo) | Protocollo v1.1 (legacy, `config/legacy_v1.1/`) |
+| --- | --- | --- |
+| **Backend inferenza** | Distribuito via **Ollama** | Locale via HuggingFace / PyTorch |
+| **Modelli (`model_1` / `model_2`)** | `qwen2.5:1.5b` / `gemma3:1b` | `Qwen2.5-0.5B` / `Qwen2.5-1.5B` |
+| **Strategia di elisione** | **Strategia B** (segnaposto atomico `[N]`) | Strategia A (elisione pura) e Strategia B (`[N]`) |
+| **Ricostruzione / Container** | Ricostruzione basata su placeholder (senza manifest JSONL), `chunk_size = 80` | Container binario `gapcomp/1` con manifest JSONL |
+| **Target di elisione** | `[0.10, 0.40, 0.80]` | `[0.10, 0.20, 0.30, 0.40, 0.50]` |
+| **Output di riferimento** | `summary_all_10_docs_normalized.csv`, `paired_comparison_summary.csv` | `combined_summary.csv` (80 righe) |
+
+---
+
+## Dataset e protocollo sperimentale
+
+* **Corpus:** `finewiki/it` — **30 documenti** suddivisi tra split `data/dev/` (**19** documenti) e `data/holdout/` (**11** documenti), sulle scale `small` (~10.000 parole), `medium` e `large`.
+* **Set valutato in v1.2:** 10 documenti `small` (`finewiki_it_small_001` – `finewiki_it_small_010`).
+* **Condizioni di selezione lessicale (4):** `random_stratified`, `function_only`, `content_band`, `anchor_preservation`.
+* **Codec lossless (3):** `ppm`, `bwt`, `deflate`.
+* **Copertura v1.2:** 360 run teorici per modello; confronto statistico eseguito sulle **354 coppie effettive** (`model_1` vs `model_2`). I 6 run mancanti su `model_2` (`B_80_random_stratified` su `finewiki_it_small_005` e `006` con codec `ppm`, `bwt` e `deflate`) sono tracciati in `experiments/outputs/reconstructions/model_2/missing_runs_model_2.csv`.
+
+---
+
+## Risultati sperimentali
+
+### 1. Pipeline distribuita — Protocollo v1.2 (354 run appaiati, 10 documenti `small`)
+
+Sui dataset normalizzati (`experiments/outputs/reconstructions/`), **`model_1` (`qwen2.5:1.5b`)** genera molti più *exact hit*, mentre **`model_2` (`gemma3:1b`)** ottiene una quota molto superiore di ricostruzioni `identity_lossless` mantenendo efficienza di compressione pressoché identica:
+
+| Metrica aggregata (v1.2, 354 coppie) | `model_1` (`qwen2.5:1.5b`) | `model_2` (`gemma3:1b`) |
+| --- | :---: | :---: |
+| **Exact hit totali** | `13.593` | `840` |
+| **Tasso `identity_lossless`** | `8,47%` | `63,56%` |
+| **Fedeltà media** | — | `99,99%` |
+| **Compression ratio combinato medio (PPM)** | `~0,325` | `~0,325` |
+| **`vs_baseline` medio (PPM)** | `1,13×` | `1,13×` |
+
+Estratto comparativo su **PPM** per target di elisione (`paired_comparison_summary.csv`):
+
+| Target | Modello | Ratio combinato | `vs_baseline` | Exact hit medi | `identity_lossless` |
+| :---: | --- | :---: | :---: | :---: | :---: |
+| `0.10` | `model_1` (`qwen2.5:1.5b`) | `0.3141` | `1.0929` | `39.95` | `0.00%` |
+| `0.10` | `model_2` (`gemma3:1b`) | `0.3142` | `1.0936` | `4.10` | `47.50%` |
+| `0.80` | `model_1` (`qwen2.5:1.5b`) | `0.3253` | `1.1359` | — | — |
+| `0.80` | `model_2` (`gemma3:1b`) | `0.3252` | `1.1356` | — | — |
+
+Con `deflate`, i rapporti di compressione superano `0.40` su entrambi i modelli.
+
+#### Grafici comparativi v1.2 (`experiments/outputs/plots/`)
+
+**Compression ratio per codec e target di elisione**
+![Compression ratio per codec e target](experiments/outputs/plots/01_compression_ratio_by_codec_and_target.png)
+
+**Ratio per strategia di mascheramento (PPM)**
+![Ratio per strategia di mascheramento PPM](experiments/outputs/plots/02_ratio_by_mask_strategy_ppm.png)
+
+**Confronto exact hit vs fedeltà**
+![Exact hits vs fidelity](experiments/outputs/plots/03_exact_hits_vs_fidelity.png)
+
+**Heatmap dell'overhead rispetto alla baseline**
+![Overhead vs baseline heatmap](experiments/outputs/plots/04_overhead_vs_baseline_heatmap.png)
+
+---
+
+### 2. Riferimento locale — Pipeline v1.1 / Fase 7 (`finewiki_it_small_001`)
+
+I risultati storici della pipeline locale HuggingFace/PyTorch su `finewiki_it_small_001` (`combined_summary.csv`, 80 righe) confermano **PPM** come codec più efficiente e verifica `identity_lossless` al `100%` sul container `gapcomp/1`:
+
+| Codec / Metrica | `model_1` (`Qwen2.5-0.5B`) | `model_2` (`Qwen2.5-1.5B`) |
+| --- | :---: | :---: |
+| **Ratio medio — PPM** | `0.3561` | `0.3559` |
+| **Ratio medio — BWT** | `0.4043` | `0.4040` |
+| **Ratio medio — Deflate** | `0.4961` | `0.4959` |
+| **`vs_baseline` medio** | `1.761×` | `1.760×` |
+| **`identity_lossless`** | `100%` | `100%` |
+| **Token accuracy** | `0.78%` | `4.57%` |
+| **Gap accuracy** | `0.45%` | `3.55%` |
+| **BLEU medio** | `23.23` | `25.89` |
+| **ROUGE-L medio** | `0.4932` | `0.5535` |
+
+#### Grafici Fase 7 — 300 DPI (`experiments/outputs/phase7/figures/`)
+
+**Compressione rispetto alla baseline**
+![Compressione vs baseline](experiments/outputs/phase7/figures/01_compressione_vs_baseline.png)
+
+**Fedeltà per ratio di elisione**
+![Fedelta per ratio](experiments/outputs/phase7/figures/02_fedelta_per_ratio.png)
+
+**Analisi degli errori per condizione**
+![Errori per condizione](experiments/outputs/phase7/figures/03_errori_per_condizione.png)
+
+**Controlli di protocollo**
+![Controlli protocollo](experiments/outputs/phase7/figures/04_controlli_protocollo.png)
+
+---
+
+## Stato delle fasi
+
+* **Fase 0–1:** Setup ambiente e definizione protocollo sperimentale — completate
+* **Fase 2:** Generazione scheletri e strategie di elisione — completata
+* **Fase 3–4:** Preparazione corpus `finewiki/it` (`dev` / `holdout`) e split — completate
+* **Fase 5:** Inferenza LLM e ricostruzione gap — completata
+* **Fase 6:** Compressione residui e packaging archivi (`ppm`, `bwt`, `deflate`) — completata
+* **Fase 7:** Valutazione metriche di fedeltà, accuratezza, controlli di protocollo e grafici — completata
+
+---
+
+## Struttura del repository
+
+```text
+Progressive-Neural-Compression-with-Loseless-Residuals/
+├── README.md
+├── requirements.txt
+├── pipeline.sh
+├── struttura_progetto.txt
+├── config/
+│   ├── base.yaml
+│   ├── elision.yaml
+│   ├── inference.yaml
+│   ├── metrics.yaml
+│   ├── tokenizer.yaml
+│   └── legacy_v1.1/
+├── data/
+│   ├── dev/
+│   ├── holdout/
+│   └── external/
+├── elision/
+│   ├── generator.py
+│   └── tokenizer.py
+├── inference/
+├── compression/
+│   ├── codecs.py
+│   ├── container.py
+│   └── residuals.py
+├── evaluation/
+├── experiments/
+│   ├── prepare_corpora.py
+│   ├── run_phase2.py
+│   ├── run_phase5.py
+│   ├── run_phase6.py
+│   ├── run_phase7.py
+│   ├── compress_only.py
+│   ├── decompress_only.py
+│   └── outputs/
+│       ├── plots/
+│       ├── phase7/figures/
+│       └── reconstructions/
+│           ├── paired_comparison_summary.csv
+│           ├── model_1/summary_all_10_docs_normalized.csv
+│           └── model_2/
+│               ├── summary_all_10_docs_normalized.csv
+│               └── missing_runs_model_2.csv
+├── logs/
+└── tests/
+    ├── test_config_consistency.py
+    ├── test_fase2.py
+    ├── test_fase6.py
+    └── test_fase7.py
+```
+
+---
+
+## Installazione ed esecuzione (Protocollo v1.2)
+
+### 1. Ambiente Python (3.12)
+
+**macOS / Linux:**
 
 ```bash
-# 1. Creazione e attivazione ambiente virtuale
-python3 -m venv ~/venvs/gap-compression
-source ~/venvs/gap-compression/bin/activate
-
-# 2. Installazione dipendenze Python
+python3.12 -m venv .venv
+source .venv/bin/activate
 pip install -r requirements.txt
-
-# 3. Avvio servizio Ollama e download dei modelli configurati (config/inference.yaml)
-ollama serve &
-ollama pull qwen2.5:1.5b   # model_1 (~1.0 GB)
-ollama pull gemma3:1b      # model_2 (~0.8 GB)
 ```
 
----
+> Su **Linux** con GPU NVIDIA è possibile usare il supporto CUDA per gli esperimenti locali legacy; su **macOS** il backend Apple `mps` può presentare instabilità numeriche nella pipeline locale (mitigate forzando CPU `float32`).
 
-## Riproduzione Passo dopo Passo
-
-### Step 1 — Preparazione del corpus e generazione degli scheletri (Fasi 1–2)
-
-Genera i 10 documenti di test italiani (`finewiki_it_small_001` … `finewiki_it_small_010`, ~10.000 parole ciascuno), le liste lessicali esterne e gli scheletri/manifest per tutte le strategie e i tassi di elisione (`0.1`, `0.4`, `0.8`):
+### 2. Setup Ollama
 
 ```bash
-source ~/venvs/gap-compression/bin/activate
+ollama pull qwen2.5:1.5b
+ollama pull gemma3:1b
+```
 
+### 3. Workflow principale
+
+```bash
+# Preparazione dei corpus
 python experiments/prepare_corpora.py
-ls data/external/it_*.txt >/dev/null 2>&1 || python experiments/build_external_lists.py
-python experiments/run_phase2.py --all
+
+# Generazione degli scheletri (Fase 2)
+python experiments/run_phase2.py
+
+# Compressione e decompressione (chunk size = 80)
+python experiments/compress_only.py
+python experiments/decompress_only.py
+
+# Controllo coerenza configurazioni e test
+pytest tests/test_config_consistency.py
 ```
 
-### Step 2 — Decompressione distribuita degli archivi `.zip`
-
-Posizionare gli archivi `.zip` generati dall'encoder in `experiments/outputs/containers/<model_id>/<doc_id>/` ed eseguire `experiments/decompress_only.py` con finestra di contesto allineata all'encoder (`--chunk-words 80`):
-
-```bash
-# Decompressione singolo documento con salvataggio dei .txt ricostruiti
-python experiments/decompress_only.py --model model_1 --doc-id finewiki_it_small_001 --write-text
-
-# Esecuzione batch su tutti i documenti disponibili per model_1 e model_2 (macOS caffeinate)
-caffeinate -i bash -c '
-for m in model_1 model_2; do
-  for d in experiments/outputs/containers/$m/finewiki_it_small_*; do
-    [ -d "$d" ] || continue
-    doc=$(basename "$d")
-    [ -f "experiments/outputs/reconstructions/$m/$doc/decompression_report.csv" ] && continue
-    python experiments/decompress_only.py --model "$m" --doc-id "$doc" --write-text
-  done
-done
-'
-```
-
-> **Nota sulla cache delle predizioni:** per ogni documento, le 12 combinazioni (4 condizioni di selezione × 3 tassi di elisione) vengono inferite una sola volta e salvate in `_pred_cache/`, venendo poi riutilizzate istantaneamente per tutti e tre i codec (`ppm`, `bwt`, `deflate`). Inoltre, se una combinazione presenta `0` exact hit (`=`), l'inferenza Ollama viene saltata automaticamente.
-
-### Step 3 — Aggregazione dei report e verifica della fedeltà testuale
-
-Unisce i `decompression_report.csv` dei 10 documenti in un unico file `summary_all_10_docs.csv` per ciascun modello, calcolando anche la percentuale di fedeltà testuale (`word_fidelity_pct`) rispetto ai documenti originali in `data/raw/`:
-
-```bash
-PYTHONPATH=. python -c "
-import pandas as pd
-from difflib import SequenceMatcher
-from pathlib import Path
-
-for model in ['model_1', 'model_2']:
-    files = sorted(Path(f'experiments/outputs/reconstructions/{model}').glob('finewiki_it_small_*/decompression_report.csv'))
-    if not files:
-        continue
-    df = pd.concat([pd.read_csv(f) for f in files], ignore_index=True)
-    word_accs = []
-    for _, row in df.iterrows():
-        orig = Path(f'data/raw/{row[\"doc_id\"]}.txt').read_text(encoding='utf-8').split()
-        rec_path = Path(f'experiments/outputs/reconstructions/{model}/{row[\"doc_id\"]}/{row[\"tag\"]}.{row[\"algorithm\"]}.txt')
-        rec = rec_path.read_text(encoding='utf-8').split()
-        sm = SequenceMatcher(None, orig, rec, autojunk=False)
-        matched = sum(i2 - i1 for tag, i1, i2, j1, j2 in sm.get_opcodes() if tag == 'equal')
-        word_accs.append(round(matched / len(orig) * 100, 4))
-    df['word_fidelity_pct'] = word_accs
-    out = Path(f'experiments/outputs/reconstructions/{model}/summary_all_10_docs.csv')
-    df.to_csv(out, index=False)
-    print(f'[{model}] Aggregati {df[\"doc_id\"].nunique()} documenti ({len(df)} righe) -> {out}')
-"
-```
+È inoltre disponibile `pipeline.sh` nella root come script di orchestrazione.
 
 ---
 
-## Risultati Sperimentali (Dataset `small`, 10 documenti)
+## Limiti noti e note metodologiche
 
-Confronto delle metriche medie aggregate tra **`model_1` (`qwen2.5:1.5b`, 360 archivi)** e **`model_2` (`gemma3:1b`, 354 archivi)** con `--chunk-words 80`:
-
-| Algoritmo | Target Elisione | `model_1` Ratio (`qwen2.5:1.5b`) | `model_2` Ratio (`gemma3:1b`) | `vs_baseline` (`model_2`) | Exact Hits `=` (`model_2`) | Fedeltà `model_1` | Fedeltà `model_2` |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **PPM** | `0.1` | **0.3141** | **0.3143** | 1.0936× | 4.10 | 99.9477% | **99.9922%** |
-| **PPM** | `0.4` | 0.3352 | 0.3351 | 1.1659× | 2.03 | 99.8977% | **99.9926%** |
-| **PPM** | `0.8` | 0.3276 | 0.3252 | 1.1356× | 0.92 | 99.9293% | **99.9988%** |
-| **BWT** | `0.1` | 0.3525 | 0.3529 | 1.0887× | 4.10 | 99.9477% | **99.9922%** |
-| **BWT** | `0.4` | 0.3770 | 0.3771 | 1.1630× | 2.03 | 99.8977% | **99.9926%** |
-| **BWT** | `0.8` | 0.3680 | 0.3657 | 1.1318× | 0.92 | 99.9293% | **99.9988%** |
-| **Deflate** | `0.1` | 0.3928 | 0.3931 | 1.0983× | 4.10 | 99.9477% | **99.9922%** |
-| **Deflate** | `0.4` | 0.4218 | 0.4217 | 1.1779× | 2.03 | 99.8977% | **99.9926%** |
-| **Deflate** | `0.8` | 0.4125 | 0.4097 | 1.1483× | 0.92 | 99.9293% | **99.9988%** |
-
-### Principali Evidenze Empiriche
-
-1. **Gerarchia dei compressori e punto di ottimo:** su entrambi i modelli si conferma l'ordinamento **PPM < BWT < Deflate**, con il miglior rapporto di compressione raggiunto al **10% di elisione (`0.1`)** (`~0.314` con PPM). A tassi più elevati (`0.4`), la crescita dello stream correttivo `+testo` supera il risparmio ottenuto sullo scheletro.
-2. **Overhead strutturale vs capacità predittiva:** con modelli leggeri (~1B–1.5B parametri), il costo sintattico dei segnaposto `[N]` nello scheletro e dei residui espliciti mantiene il rapporto combinato ~9%–18% al di sopra della compressione diretta del file originale (`vs_baseline` tra `1.0887` e `1.1779`).
-3. **Determinismo cross-hardware (Linux vs Apple Silicon Metal):** pur fissando `temperature=0.0` e `seed=42`, l'esecuzione dell'encoder e del decoder su architetture GPU diverse introduce micro-differenze di arrotondamento in virgola mobile sui gap `=` (fedeltà media del **99,93%** su `qwen2.5:1.5b`, che sale al **99,995%** su `gemma3:1b` grazie al minor numero di `=`). Per garantire l'identità bit-a-bit (`SHA-256`) cross-platform senza vincolare l'hardware occorre includere le predizioni nel container, mentre trasmettere solo `skeleton + residuals` in `.zip` massimizza la compattezza a fronte di una ricostruzione quasi-lossless tra macchine eterogenee.
-
----
-
-## Struttura Principale del Repository
-
-* `config/inference.yaml` — Configurazione dei modelli Ollama (`model_1`, `model_2`) e parametri di decodifica.
-* `compression/` — Implementazione dei codec (`ppm`, `bwt`, `deflate`) e gestione dei container.
-* `experiments/prepare_corpora.py` — Estrazione e normalizzazione dei documenti di test da `finewiki/it`.
-* `experiments/run_phase2.py` — Generazione degli scheletri bucati e dei `manifest.jsonl`.
-* `experiments/compress_only.py` — Generazione degli archivi `.zip` (`skeleton` + `residuals`).
-* `experiments/decompress_only.py` — Decompressione distribuita degli archivi `.zip` tramite Ollama e verifica `SHA-256`.
-* `experiments/outputs/reconstructions/model_1/summary_all_10_docs.csv` — Risultati aggregati `qwen2.5:1.5b`.
-* `experiments/outputs/reconstructions/model_2/summary_all_10_docs.csv` — Risultati aggregati `gemma3:1b`.
-
-
-### Grafici Comparativi (`model_1` vs `model_2`)
-
-![Compression Ratio per Codec e Target](experiments/outputs/plots/01_compression_ratio_by_codec_and_target.png)
-![Strategie di Mascheramento su PPM](experiments/outputs/plots/02_ratio_by_mask_strategy_ppm.png)
-![Exact Hits vs Fedeltà Cross-Hardware](experiments/outputs/plots/03_exact_hits_vs_fidelity.png)
-![Heatmap Overhead vs Baseline PPM](experiments/outputs/plots/04_overhead_vs_baseline_heatmap.png)
+* **Run mancanti su `model_2`:** 6 configurazioni `B_80_random_stratified` (`finewiki_it_small_005` e `006`, codec `ppm`, `bwt`, `deflate`) non sono incluse nel confronto appaiato v1.2; tutte le statistiche aggregate riportate usano le **354 coppie** effettivamente disponibili (`missing_runs_model_2.csv`).
+* **Differenze hardware e precisione:** piccole divergenze in virgola mobile tra architetture diverse possono influire sulla selezione dei gap e sulla riproducibilità bit-a-bit.
+* **Prompting:** la pipeline richiede prompt *zero-shot* per ridurre il rischio di derive testuali durante la ricostruzione.
+* **Saturazione lessicale:** alcune condizioni di selezione dei gap presentano saturazione strutturale ai target più elevati.
+* **Coerenza `model_2`:** questo README adotta la mappatura ufficiale del Protocollo v1.2 (`model_1 = qwen2.5:1.5b`, `model_2 = gemma3:1b`).
