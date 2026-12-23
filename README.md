@@ -38,28 +38,32 @@ Per preservare la tracciabilità sperimentale, il repository separa esplicitamen
 
 ## Risultati sperimentali
 
-### 1. Pipeline distribuita — Protocollo v1.2 (354 run appaiati, 10 documenti `small`)
+### 1. Pipeline distribuita — Protocollo v1.2 (media su 10 documenti `small`)
 
-Sui dataset normalizzati (`experiments/outputs/reconstructions/`), **`model_1` (`qwen2.5:1.5b`)** genera molti più *exact hit*, mentre **`model_2` (`gemma3:1b`)** ottiene una quota molto superiore di ricostruzioni `identity_lossless` mantenendo efficienza di compressione pressoché identica:
+Confronto diretto tra **baseline classica**, **`model_1` (`qwen2.5:1.5b`)** e **`model_2` (`gemma3:1b`)** sui tre codec e sui target di elisione (`01_compression_ratio_by_codec_and_target.png`):
 
-| Metrica aggregata (v1.2, 354 coppie) | `model_1` (`qwen2.5:1.5b`) | `model_2` (`gemma3:1b`) |
-| --- | :---: | :---: |
-| **Exact hit totali** | `13.593` | `840` |
-| **Tasso `identity_lossless`** | `8,47%` | `63,56%` |
-| **Fedeltà media** | — | `99,99%` |
-| **Compression ratio combinato medio (PPM)** | `~0,325` | `~0,325` |
-| **`vs_baseline` medio (PPM)** | `1,13×` | `1,13×` |
+| Codec | Target | Baseline classica | `model_1` (`qwen2.5:1.5b`) | `model_2` (`gemma3:1b`) |
+| --- | :---: | :---: | :---: | :---: |
+| **PPM** | `10%` | `0.287` | `0.314` | `0.314` |
+| **PPM** | `40%` | `0.287` | `0.335` | `0.335` |
+| **PPM** | `80%` | `0.287` | `0.328` | `0.325` |
+| **BWT** | `10%` | `0.324` | `0.353` | `0.353` |
+| **BWT** | `40%` | `0.324` | `0.377` | `0.377` |
+| **BWT** | `80%` | `0.324` | `0.368` | `0.366` |
+| **Deflate** | `10%` | `0.358` | `0.393` | `0.393` |
+| **Deflate** | `40%` | `0.358` | `0.422` | `0.422` |
+| **Deflate** | `80%` | `0.357` | `0.413` | `0.410` |
 
-Estratto comparativo su **PPM** per target di elisione (`paired_comparison_summary.csv`):
+**Trade-off Exact Hits vs Fedeltà Cross-Hardware (`Linux -> Metal`)** (`03_exact_hits_vs_fidelity.jpg`):
 
-| Target | Modello | Ratio combinato | `vs_baseline` | Exact hit medi | `identity_lossless` |
-| :---: | --- | :---: | :---: | :---: | :---: |
-| `0.10` | `model_1` (`qwen2.5:1.5b`) | `0.3141` | `1.0929` | `39.95` | `0.00%` |
-| `0.10` | `model_2` (`gemma3:1b`) | `0.3142` | `1.0936` | `4.10` | `47.50%` |
-| `0.80` | `model_1` (`qwen2.5:1.5b`) | `0.3253` | `1.1359` | — | — |
-| `0.80` | `model_2` (`gemma3:1b`) | `0.3252` | `1.1356` | — | — |
+| Strategia | Exact hits medi `model_1` | Exact hits medi `model_2` | Fedeltà `model_1` | Fedeltà `model_2` |
+| --- | :---: | :---: | :---: | :---: |
+| `Anchor Preservation` | `22.5` | `2.2` | `99.969%` | `99.993%` |
+| `Content Band` | `15.4` | `0.9` | `99.970%` | `99.998%` |
+| `Function Only` | `90.2` | `3.4` | `99.812%` | `99.997%` |
+| `Random Stratified` | `22.9` | `3.0` | `99.950%` | `99.990%` |
 
-Con `deflate`, i rapporti di compressione superano `0.40` su entrambi i modelli.
+Complessivamente, sulle 354 coppie appaiate, `model_1` ottiene un numero molto superiore di *exact hit* (`13.593` totali, `identity_lossless = 8,47%`), mentre `model_2` garantisce maggiore determinismo cross-hardware (`840` *exact hit* totali, `identity_lossless = 63,56%`, fedeltà `≥ 99,990%` su tutte le strategie).
 
 #### Grafici comparativi v1.2 (`experiments/outputs/plots/`)
 
@@ -69,10 +73,10 @@ Con `deflate`, i rapporti di compressione superano `0.40` su entrambi i modelli.
 **Ratio per strategia di mascheramento (PPM)**
 ![Ratio per strategia di mascheramento PPM](experiments/outputs/plots/02_ratio_by_mask_strategy_ppm.png)
 
-**Confronto exact hit vs fedeltà**
-![Exact hits vs fidelity](experiments/outputs/plots/03_exact_hits_vs_fidelity.png)
+**Confronto exact hit vs fedeltà cross-hardware**
+![Exact hits vs fidelity](experiments/outputs/plots/03_exact_hits_vs_fidelity.jpg)
 
-**Heatmap dell'overhead rispetto alla baseline**
+**Heatmap dell'overhead rispetto alla baseline PPM (`1.000× = parità`)**
 ![Overhead vs baseline heatmap](experiments/outputs/plots/04_overhead_vs_baseline_heatmap.png)
 
 ---
@@ -156,6 +160,8 @@ Progressive-Neural-Compression-with-Loseless-Residuals/
 │   ├── run_phase7.py
 │   ├── compress_only.py
 │   ├── decompress_only.py
+│   ├── plot_results.py
+│   ├── plot_phase7.py
 │   └── outputs/
 │       ├── plots/
 │       ├── phase7/figures/
@@ -212,15 +218,3 @@ python experiments/decompress_only.py
 # Controllo coerenza configurazioni e test
 pytest tests/test_config_consistency.py
 ```
-
-È inoltre disponibile `pipeline.sh` nella root come script di orchestrazione.
-
----
-
-## Limiti noti e note metodologiche
-
-* **Run mancanti su `model_2`:** 6 configurazioni `B_80_random_stratified` (`finewiki_it_small_005` e `006`, codec `ppm`, `bwt`, `deflate`) non sono incluse nel confronto appaiato v1.2; tutte le statistiche aggregate riportate usano le **354 coppie** effettivamente disponibili (`missing_runs_model_2.csv`).
-* **Differenze hardware e precisione:** piccole divergenze in virgola mobile tra architetture diverse possono influire sulla selezione dei gap e sulla riproducibilità bit-a-bit.
-* **Prompting:** la pipeline richiede prompt *zero-shot* per ridurre il rischio di derive testuali durante la ricostruzione.
-* **Saturazione lessicale:** alcune condizioni di selezione dei gap presentano saturazione strutturale ai target più elevati.
-* **Coerenza `model_2`:** questo README adotta la mappatura ufficiale del Protocollo v1.2 (`model_1 = qwen2.5:1.5b`, `model_2 = gemma3:1b`).
